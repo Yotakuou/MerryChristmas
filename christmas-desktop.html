@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Happy Christmas — Scan to Light the Tree</title>
+<style>
+  :root{
+    --zwork-preview-accent:#ffd166;
+    --zwork-preview-mode:dark;
+    --zwork-preview-font-family:"Segoe UI", system-ui, -apple-system, sans-serif;
+    --zwork-preview-type-scale:1;
+    --zwork-preview-density:normal;
+    --zwork-preview-motion:1;
+    --ink:#eaf2ff;
+    --dim:rgba(234,242,255,.55);
+    --accent:#ffd166;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%;background:#000;overflow:hidden}
+  body{
+    font-family:var(--zwork-preview-font-family);
+    color:var(--ink);
+    -webkit-user-select:none;user-select:none;
+  }
+  .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  canvas{image-rendering:pixelated}
+  canvas#fx{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+
+  /* ---------- QR stage ---------- */
+  #qrStage{
+    position:fixed;left:50%;top:57%;transform:translate(-50%,-50%);
+    z-index:2;
+    transition:opacity .6s ease, transform .8s cubic-bezier(.6,-0.3,.3,1.4), filter .6s ease;
+  }
+  #qrStage.gone{opacity:0;transform:translate(-50%,-50%) scale(1.6);filter:blur(14px);pointer-events:none}
+  #qrCard{
+    position:relative;
+    padding:18px;border-radius:18px;
+    background:rgba(255,255,255,.04);
+    border:1px solid rgba(255,209,102,.25);
+    cursor:pointer;
+    animation:qrPulse 2.6s ease-in-out infinite;
+  }
+  @keyframes qrPulse{
+    0%,100%{box-shadow:0 0 24px rgba(255,209,102,.18),0 0 90px rgba(90,200,255,.10) inset}
+    50%{box-shadow:0 0 54px rgba(255,209,102,.45),0 0 120px rgba(90,200,255,.16) inset}
+  }
+  #qrCard img{display:block;width:min(58vw,240px);height:auto;image-rendering:pixelated}
+  #qrCard::after{ /* scan line */
+    content:"";position:absolute;left:10px;right:10px;height:2px;
+    background:linear-gradient(90deg,transparent,#6ee7ff,#ffd166,transparent);
+    box-shadow:0 0 12px #6ee7ff;
+    animation:scanline 2.8s ease-in-out infinite;
+  }
+  @keyframes scanline{0%{top:8%;opacity:0}12%{opacity:1}50%{top:90%}88%{opacity:1}100%{top:8%;opacity:0}}
+  @media (prefers-reduced-motion: reduce){
+    #qrCard{animation:none;box-shadow:0 0 30px rgba(255,209,102,.3)}
+    #qrCard::after{display:none}
+    #qrStage{transition:none}
+  }
+  /* ---------- replay ---------- */
+  #replay{
+    position:fixed;top:16px;right:16px;z-index:3;
+    background:rgba(0,0,0,.4);border:1px solid rgba(234,242,255,.22);border-radius:6px;
+    padding:8px 12px;cursor:pointer;opacity:0;transition:opacity .3s ease;
+  }
+  #replay.show{opacity:1}
+  #replay canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="fx"></canvas>
+
+<div id="qrStage">
+  <div id="qrCard" title="Tap to preview the magic">
+    <img id="qrImg" alt="QR code linking to the mobile page">
+  </div>
+</div>
+<h1 class="sr-only">Happy Christmas — scan with your phone to light the tree</h1>
+<button id="replay" aria-label="Replay" hidden><canvas id="replayTxt" width="76" height="16"></canvas></button>
+
+<script>
+/* ============================================================
+   CONFIG — real-time link + QR target
+   ------------------------------------------------------------
+   Cross-device real time runs over MQTT over WebSocket on the
+   public EMQX broker (no account, no key). Both the phone page
+   and this page subscribe to MQTT_TOPIC; a "scan" message from
+   any of them lights the tree on every connected screen.
+   Self-host alternative: run relay.js (next to this file) and
+   point MQTT_URL at "ws://YOUR-PC-IP:8080/mqtt".
+   ============================================================ */
+const MOBILE_URL = "https://yotakuou.github.io/HappyChristmas/";
+const MQTT_URL   = "wss://broker.emqx.io:8084/mqtt";
+const MQTT_TOPIC = "xmas/tree-scan/xmas2025";
+
+/* QR image (embedded so the file stands alone) */
+document.getElementById('qrImg').src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQgAAAEIAQAAAACLjVdSAAABmUlEQVR4nO1Zwa7DMAjDUf//l/2ETdrutBuKHsumlmQckGXAZGB8WeubQ/w8/i8eVwRsMUDoGXrt03F4hFIGfiMfAmWfzsMjHiwoknwgNBCPWoTowTuFjop0teOBTQ/zozWOdRIelInkR9EkjzgVD7z2hD/P6SmRrhYPvFIDporI0R3HOscD+cXOFQRTfHh7WKQ9/IDU191mIymjTf42TY9hC1LTgcqfRKP250S6ujwoMjCoRHGeZHshT4u0qX5QGfLoUhgYE+ekSPv0GGitHp5b3GJsT8QDmxz0abaZsgbqD2QJcYqwDCeOEumUSFefB8UIuorqQHJkaD2NrKDGJKzMVEuKN2dF2tNfaEhCar3arAY6nBVp2/yCggJbh3mrnDkl0tXiEWq0fJOCVUR8zrHzLbZaNy92Ex6nP2CLW3T4kkw3h/P67fXcr8Pyo67WPeSOm2+vp5xSpPB33w3F0PklF3wPIru0yMh5fy+WWPdlmXrMPD125aM4AfWU+x8HS5CBeMAmqqNIlD19eKz+ODzS9fP4WD14/AHSp74FkSNtJwAAAABJRU5ErkJggg==";
+
+/* ================= real-time link =================
+   Three layers: BroadcastChannel + localStorage (same device),
+   plus MQTT over WebSocket (cross-device via the public EMQX
+   broker — no account needed). A "scan" message from any page
+   lights the tree on every connected screen. */
+
+/* minimal MQTT 3.1.1 client: CONNECT, SUBSCRIBE, PUBLISH (QoS 0) */
+function mqttLink(topic, clientId, onMessage){
+  let ws = null, ready = false, queue = [];
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  function vlen(n){ const out=[]; do{ let d=n%128; n=(n/128)|0; if(n>0) d|=0x80; out.push(d);}while(n>0); return out; }
+  function mStr(s){ const b = enc.encode(s); const out = new Uint8Array(2+b.length); out[0]=b.length>>8; out[1]=b.length&255; out.set(b,2); return out; }
+  function cat(parts){ const len = parts.reduce((a,p)=>a+p.length,0); const out = new Uint8Array(len); let o=0; parts.forEach(p=>{out.set(p,o);o+=p.length;}); return out; }
+  function send(buf){ if (ws && ws.readyState === 1) ws.send(buf); }
+  let pinger = null;
+  function connect(){
+    ready = false;
+    try { ws = new WebSocket(MQTT_URL, ['mqtt']); } catch(e){ return setTimeout(connect, 5000); }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      const body = cat([mStr('MQTT'), new Uint8Array([4, 0x02, 0, 60]), mStr(clientId + '-' + Date.now())]);
+      send(cat([new Uint8Array([0x10, ...vlen(body.length)]), body]));
+      if (!pinger) pinger = setInterval(() => send(new Uint8Array([0xC0, 0x00])), 45000); // PINGREQ
+    };
+    ws.onmessage = ev => {
+      const b = new Uint8Array(ev.data), type = b[0] >> 4;
+      if (type === 2){                                     // CONNACK -> SUBSCRIBE
+        const body = cat([new Uint8Array([0, 1]), mStr(topic), new Uint8Array([0])]);
+        send(cat([new Uint8Array([0x82, ...vlen(body.length)]), body]));
+      } else if (type === 9){                              // SUBACK
+        ready = true; queue.forEach(publish); queue = [];
+      } else if (type === 3){                              // PUBLISH
+        let idx = 1, mult = 1, val = 0;
+        do { const d = b[idx]; val += (d & 127) * mult; mult *= 128; idx++; } while (b[idx-1] & 128);
+        const tlen = (b[idx]<<8) | b[idx+1];
+        const t = dec.decode(b.slice(idx+2, idx+2+tlen));
+        const payload = dec.decode(b.slice(idx+2+tlen, idx+2+val));
+        if (t === topic && onMessage) onMessage(payload);
+      }
+    };
+    ws.onclose = () => { ready = false; setTimeout(connect, 3000); };
+    ws.onerror = () => {};
+  }
+  function publish(payload){
+    if (!ready){ queue.push(payload); return; }
+    const body = cat([mStr(topic), enc.encode(payload)]);
+    send(cat([new Uint8Array([0x30, ...vlen(body.length)]), body]));
+  }
+  connect();
+  const api = { publish };
+  window.__mqtt = api;
+  return api;
+}
+
+const LINK = (() => {
+  const listeners = [];
+  const fire = () => listeners.forEach(f => f());
+  try {
+    const ch = new BroadcastChannel('xmas-scan-link');
+    ch.onmessage = e => { if (e.data === 'scan') fire(); };
+    window.__bc = ch;
+  } catch (e) { /* older browser */ }
+  window.addEventListener('storage', e => {
+    if (e.key === 'xmas-scan-event') fire();
+  });
+  mqttLink(MQTT_TOPIC, 'xmas-screen', payload => {
+    if (payload === 'scan') fire();
+  });
+  return {
+    onScan: f => listeners.push(f),
+    sendScan: () => {
+      try { window.__bc && window.__bc.postMessage('scan'); } catch (e) {}
+      try { localStorage.setItem('xmas-scan-event', String(Date.now())); } catch (e) {}
+      try { if (window.__mqtt) window.__mqtt.publish('scan'); } catch (e) {}
+    }
+  };
+})();
+
+/* ================= canvas setup ================= */
+const cv = document.getElementById('fx');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+function resize(){
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+/* ================= 5x7 pixel font — ALL text is pixel blocks ================= */
+const FONT = {
+  'A':["01110","10001","10001","11111","10001","10001","10001"],
+  'B':["11110","10001","10001","11110","10001","10001","11110"],
+  'C':["01110","10001","10000","10000","10000","10001","01110"],
+  'D':["11110","10001","10001","10001","10001","10001","11110"],
+  'E':["11111","10000","10000","11110","10000","10000","11111"],
+  'F':["11111","10000","10000","11110","10000","10000","10000"],
+  'G':["01110","10001","10000","10111","10001","10001","01111"],
+  'H':["10001","10001","10001","11111","10001","10001","10001"],
+  'I':["11111","00100","00100","00100","00100","00100","11111"],
+  'K':["10001","10010","10100","11000","10100","10010","10001"],
+  'L':["10000","10000","10000","10000","10000","10000","11111"],
+  'M':["10001","11011","10101","10101","10001","10001","10001"],
+  'N':["10001","10001","11001","10101","10011","10001","10001"],
+  'O':["01110","10001","10001","10001","10001","10001","01110"],
+  'P':["11110","10001","10001","11110","10000","10000","10000"],
+  'R':["11110","10001","10001","11110","10100","10010","10001"],
+  'S':["01111","10000","10000","01110","00001","00001","11110"],
+  'T':["11111","00100","00100","00100","00100","00100","00100"],
+  'U':["10001","10001","10001","10001","10001","10001","01110"],
+  'W':["10001","10001","10001","10101","10101","10101","01010"],
+  'Y':["10001","10001","01010","00100","00100","00100","00100"],
+  '!':["00100","00100","00100","00100","00100","00000","00100"],
+  ',':["00000","00000","00000","00000","00100","00100","01000"],
+  '-':["00000","00000","00000","11111","00000","00000","00000"],
+  '·':["00000","00000","00000","00100","00000","00000","00000"]
+};
+function pixelMeasure(str, px){ return (str.length * 6 - 1) * px; }
+function pixelWrap(str, px, maxW){                 // word-wrap into pixel-width lines
+  const words = str.split(' ');
+  const lines = [];
+  let cur = '';
+  for (const wd of words){
+    const test = cur ? cur + ' ' + wd : wd;
+    if (pixelMeasure(test, px) <= maxW || !cur) cur = test;
+    else { lines.push(cur); cur = wd; }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function pixelLines(g, str, cx, cy, px, color, glow, maxW){
+  const lines = pixelWrap(str, px, maxW);
+  lines.forEach((ln, i) => pixelText(g, ln, cx, cy + (i - (lines.length - 1) / 2) * 9 * px, px, color, glow));
+}
+function pixelText(g, str, cx, cy, px, color, glow){
+  const w = pixelMeasure(str, px);
+  let x0 = cx - w / 2, y0 = cy - 3.5 * px;
+  if (glow){                                  // soft pixel halo: same blocks, larger, dim
+    g.save();
+    g.globalAlpha = 0.22;
+    g.fillStyle = color;
+    for (let i = 0; i < str.length; i++){
+      const m = FONT[str[i]] || FONT[' '];
+      if (!m) continue;
+      for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++){
+        if (m[r][c] === '1') g.fillRect(x0 + i * 6 * px + c * px - px * 0.75, y0 + r * px - px * 0.75, px * 2.5, px * 2.5);
+      }
+    }
+    g.restore();
+  }
+  g.fillStyle = color;
+  for (let i = 0; i < str.length; i++){
+    const m = FONT[str[i]] || FONT[' '];
+    if (!m) continue;
+    for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++){
+      if (m[r][c] === '1') g.fillRect(x0 + i * 6 * px + c * px, y0 + r * px, px, px);
+    }
+  }
+}
+
+/* draw the Replay button's pixel label once */
+(function(){
+  const rc = document.getElementById('replayTxt').getContext('2d');
+  pixelText(rc, 'REPLAY', 38, 8, 2, 'rgba(234,242,255,.75)');
+})();
+
+/* ================= snowfall (pixel squares) ================= */
+const snow = [];
+function initSnow(){
+  snow.length = 0;
+  const n = Math.round((W * H) / 9000);
+  for (let i = 0; i < n; i++){
+    snow.push({
+      x: Math.random() * W, y: Math.random() * H,
+      s: (1 + Math.random() * 2.2) | 0,
+      vy: 18 + Math.random() * 42,
+      vx: (Math.random() - 0.5) * 14,
+      ph: Math.random() * Math.PI * 2,
+      a: 0.25 + Math.random() * 0.5
+    });
+  }
+}
+initSnow(); addEventListener('resize', initSnow);
+
+function drawSnow(dt, t){
+  ctx.save();
+  ctx.fillStyle = '#dff3ff';
+  for (const f of snow){
+    f.y += f.vy * dt;
+    f.x += (f.vx + Math.sin(t * 0.8 + f.ph) * 12) * dt;
+    if (f.y > H + 6){ f.y = -6; f.x = Math.random() * W; }
+    if (f.x > W + 6) f.x = -6; else if (f.x < -6) f.x = W + 6;
+    ctx.globalAlpha = f.a;
+    ctx.fillRect(f.x | 0, f.y | 0, f.s, f.s);
+  }
+  ctx.restore();
+}
+
+/* ================= 2D pixel-art tiered christmas tree ================= */
+function buildTree(){
+  const pts = [];
+  const rnd = Math.random;
+  const TIERS = 5, TH = 8;
+  const ROWS = TIERS * TH;
+  const greens = ['#1fae4f','#27c95f','#0e8f3c','#3ad97a','#159c46','#56e890'];
+  const lights = ['#bfeeb0','#e8ffd8','#8fdc78'];
+  const ormColors = ['#ff4d6d','#4dc9ff','#ff6ee7','#ffd166','#ffa94d'];
+
+  const halfAt = (tier, rr) => 2.5 + tier * 3.4 + rr * 0.9;
+
+  for (let r = 0; r < ROWS; r++){
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = halfAt(tier, rr);
+    const tierBottom = rr >= TH - 2;
+    for (let c = -Math.ceil(half); c <= Math.ceil(half); c++){
+      if (Math.abs(c) > half) continue;
+      const edge = Math.abs(c) >= half - 1;
+      if (Math.abs(c) === Math.ceil(half) && rnd() < 0.3) continue;
+      if (!edge && rnd() < 0.05) continue;
+      let color;
+      if (tierBottom && Math.abs(c) > half * 0.45 && rnd() < 0.85) color = lights[(rnd() * lights.length) | 0];
+      else if (edge && rr > TH * 0.3 && rnd() < 0.15) color = lights[(rnd() * lights.length) | 0];
+      else color = greens[(rnd() * greens.length) | 0];
+      pts.push({ col: c, row: r, c: color, kind: 'needle' });
+    }
+  }
+
+  for (let r = 2; r < ROWS; r++){
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = halfAt(tier, rr);
+    for (let c = -Math.ceil(half); c <= Math.ceil(half); c++){
+      if (Math.abs(c) > half - 1) continue;
+      const m1 = ((c - r * 0.9) % 11 + 11) % 11;
+      const m2 = ((c + r * 0.9) % 13 + 13) % 13;
+      if (m1 < 1.6) pts.push({ col: c, row: r, c: rnd() < 0.9 ? '#ff5a5a' : '#ffd166', kind: 'ribbon' });
+      else if (m2 < 1.2) pts.push({ col: c, row: r, c: rnd() < 0.9 ? '#ffd166' : '#ff5a5a', kind: 'ribbon' });
+    }
+  }
+
+  for (let i = 0; i < 42; i++){
+    const r = 3 + ((rnd() * (ROWS - 6)) | 0);
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = Math.floor(halfAt(tier, rr)) - 1;
+    const c = ((rnd() * (half * 2 + 1)) | 0) - half;
+    const color = ormColors[(rnd() * ormColors.length) | 0];
+    pts.push({ col: c, row: r, c: color, kind: 'ornament' });
+    if (rnd() < 0.45){
+      pts.push({ col: c + 1, row: r, c: color, kind: 'ornament' });
+      pts.push({ col: c, row: r + 1, c: color, kind: 'ornament' });
+      pts.push({ col: c + 1, row: r + 1, c: color, kind: 'ornament' });
+    }
+  }
+
+  for (let r = ROWS; r < ROWS + 6; r++){
+    for (let c = -2; c <= 2; c++){
+      pts.push({ col: c, row: r, c: rnd() < 0.5 ? '#8a5a2b' : '#6e4520', kind: 'trunk' });
+    }
+  }
+
+  const STAR = [
+    "0001000",
+    "0011100",
+    "1111111",
+    "0111110",
+    "0011100",
+    "0110110",
+    "0100010"
+  ];
+  const starRow0 = -9;
+  STAR.forEach((line, r) => {
+    [...line].forEach((ch, c) => {
+      if (ch !== '1') return;
+      const isRim = r === 0 || r === 6 || c === 0 || c === 6;
+      const color = isRim ? '#e89b2e' : (rnd() < 0.25 ? '#fff3b0' : '#ffd166');
+      pts.push({ col: c - 3, row: starRow0 + r, c: color, kind: 'star' });
+    });
+  });
+
+  for (const p of pts){
+    const a = rnd() * 6.28, R = 0.35 + rnd() * 0.75;
+    p.sxN = Math.cos(a) * R;
+    p.syN = (rnd() * 2 - 1) * 0.9;
+    p.delay = Math.max(0, p.row) * 0.04 + rnd() * 0.35;
+    p.dur = 0.9 + rnd() * 0.8;
+    p.tw = rnd() * Math.PI * 2;
+    p.tws = p.kind === 'star' ? 3.2 : 1.5 + rnd() * 2.5;
+  }
+  return pts;
+}
+
+/* burst pixels when the QR dissolves */
+const burst = [];
+function makeBurst(cx, cy){
+  for (let i = 0; i < 260; i++){
+    const a = Math.random() * 6.28, sp = 120 + Math.random() * 520;
+    burst.push({
+      x: cx, y: cy,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 140,
+      life: 0.7 + Math.random() * 1.1, age: 0,
+      c: ['#ffd166','#6ee7ff','#ff6ee7','#ffffff'][i % 4],
+      s: (2 + Math.random() * 4) | 0
+    });
+  }
+}
+
+/* ================= state machine ================= */
+let state = 'qr';               // qr → burst → assemble → tree
+let tree = null, treeStart = 0;
+const qrStage = document.getElementById('qrStage');
+const replayBtn = document.getElementById('replay');
+
+function triggerScan(){
+  if (state !== 'qr') return;
+  state = 'burst';
+  const r = document.getElementById('qrCard').getBoundingClientRect();
+  makeBurst(r.left + r.width / 2, r.top + r.height / 2);
+  qrStage.classList.add('gone');
+  setTimeout(() => {
+    state = 'assemble';
+    tree = buildTree();
+    treeStart = performance.now() / 1000;
+    setTimeout(() => { replayBtn.hidden = false; replayBtn.classList.add('show'); }, 4200);
+  }, 550);
+}
+LINK.onScan(triggerScan);
+document.getElementById('qrCard').addEventListener('click', triggerScan);
+replayBtn.addEventListener('click', () => {
+  replayBtn.classList.remove('show'); replayBtn.hidden = true;
+  tree = null; burst.length = 0;
+  qrStage.classList.remove('gone');
+  state = 'qr';
+});
+
+/* ================= render ================= */
+let last = performance.now();
+function frame(now){
+  const t = now / 1000, dt = Math.min((now - last) / 1000, 0.05); last = now;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+
+  drawSnow(dt, t);
+
+  /* burst */
+  for (let i = burst.length - 1; i >= 0; i--){
+    const b = burst[i];
+    b.age += dt;
+    if (b.age > b.life){ burst.splice(i, 1); continue; }
+    b.vy += 420 * dt;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    ctx.globalAlpha = 1 - b.age / b.life;
+    ctx.fillStyle = b.c;
+    ctx.fillRect(b.x | 0, b.y | 0, b.s, b.s);
+  }
+  ctx.globalAlpha = 1;
+
+  /* pixel UI text (state-dependent) */
+  const titlePx = Math.max(3, Math.min(5, Math.floor(W * 0.82 / pixelMeasure('HAPPY CHRISTMAS', 1))));
+  if (state === 'qr'){
+    pixelLines(ctx, 'A LITTLE MAGIC, ON DEMAND', W / 2, H * 0.30, 2, 'rgba(234,242,255,.55)', false, W * 0.92);
+    pixelLines(ctx, 'HAPPY CHRISTMAS', W / 2, H * 0.30 + 30, titlePx, '#eaf2ff', true, W * 0.92);
+    const qrH = Math.min(W * 0.58, 240) + 36;
+    pixelLines(ctx, 'SCAN WITH YOUR PHONE TO LIGHT THE TREE', W / 2, H * 0.57 + qrH / 2 + 26, 2, 'rgba(234,242,255,.55)', false, W * 0.92);
+  } else if (tree){
+    pixelLines(ctx, 'MERRY CHRISTMAS · WITH LIGHT', W / 2, H * 0.92, 3, '#ffd166', true, W * 0.92);
+  }
+
+  /* pixel tree */
+  if (tree){
+    const PX = Math.max(6, Math.min(W * 0.85 / 48, H * 0.62 / 58));
+    const cx = W / 2, cy = H * 0.47 - 21 * PX;
+    const elapsed = t - treeStart;
+
+    for (const p of tree){
+      const tx = cx + p.col * PX;
+      const ty = cy + p.row * PX;
+      const sx = cx + p.sxN * W * 0.6;
+      const sy = H / 2 + p.syN * H * 0.6;
+      const local = (elapsed - p.delay) / p.dur;
+      if (local <= 0) continue;
+      let x, y, appear;
+      if (local >= 1){ x = tx; y = ty; appear = 1; }
+      else {
+        const e = 1 - Math.pow(1 - local, 3);
+        x = sx + (tx - sx) * e;
+        y = sy + (ty - sy) * e;
+        appear = e;
+      }
+      const size = PX * (0.35 + 0.65 * appear);
+      const twinkle = 0.6 + 0.4 * Math.sin(t * p.tws * 2 + p.tw);
+      ctx.globalAlpha = Math.min(appear, 1) * twinkle;
+      ctx.fillStyle = p.c;
+      ctx.fillRect(x - size / 2, y - size / 2, size, size);
+      if (p.kind === 'star' && appear > 0.9){
+        ctx.globalAlpha = twinkle * 0.9;
+        ctx.fillStyle = '#ffffff';
+        const s2 = size * 0.4;
+        ctx.fillRect(x - s2 / 2, y - s2 / 2, s2, s2);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
