@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Merry Christmas! — Tap to Light the Tree</title>
+<style>
+  :root{
+    --zwork-preview-accent:#ffd166;
+    --zwork-preview-mode:dark;
+    --zwork-preview-font-family:"Segoe UI", system-ui, -apple-system, sans-serif;
+    --zwork-preview-type-scale:1;
+    --zwork-preview-density:normal;
+    --zwork-preview-motion:1;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%;background:#000;overflow:hidden}
+  body{
+    font-family:var(--zwork-preview-font-family);
+    color:#eaf2ff;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:4vh;padding:16px;text-align:center;
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  canvas{image-rendering:pixelated}
+  canvas#fx{position:fixed;inset:0;width:100vw;height:100vh;display:block;z-index:0}
+  .stage{
+    position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:3.5vh;width:100%;
+    transition:opacity .7s ease, transform .7s ease;
+  }
+  .stage.hidden{opacity:0;transform:scale(.85);pointer-events:none}
+  canvas#pixelSmall{max-width:100%}
+  canvas#pixelText{max-width:100%;height:auto}
+  #fire{
+    background:linear-gradient(180deg,#1b2340,#0d1224);
+    border:1px solid rgba(255,209,102,.55);
+    border-radius:8px;
+    padding:14px 20px;cursor:pointer;
+    box-shadow:0 0 26px rgba(255,209,102,.25), inset 0 0 18px rgba(255,209,102,.08);
+    animation:btnPulse 2.4s ease-in-out infinite;
+    max-width:100%;
+  }
+  @keyframes btnPulse{
+    0%,100%{box-shadow:0 0 18px rgba(255,209,102,.2), inset 0 0 14px rgba(255,209,102,.06)}
+    50%{box-shadow:0 0 44px rgba(255,209,102,.5), inset 0 0 22px rgba(255,209,102,.14)}
+  }
+  #fire:active{transform:scale(.96)}
+  #fire.done{border-color:rgba(110,231,255,.6);
+    box-shadow:0 0 34px rgba(110,231,255,.4);animation:none}
+  @media (prefers-reduced-motion: reduce){
+    #fire{animation:none;box-shadow:0 0 30px rgba(255,209,102,.3)}
+    .stage{transition:none}
+  }
+  /* post-tree UI */
+  #caption{
+    position:fixed;left:0;right:0;bottom:6vh;z-index:2;text-align:center;
+    opacity:0;transition:opacity 1.2s ease;pointer-events:none;
+  }
+  #caption.show{opacity:1}
+  #replay{
+    position:fixed;top:16px;right:16px;z-index:3;
+    background:rgba(0,0,0,.4);border:1px solid rgba(234,242,255,.22);border-radius:6px;
+    padding:8px 12px;cursor:pointer;opacity:0;transition:opacity .3s ease;
+  }
+  #replay.show{opacity:1}
+  #replay canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="fx"></canvas>
+<div class="stage" id="stage">
+  <canvas id="pixelSmall" aria-hidden="true"></canvas>
+  <canvas id="pixelText"></canvas>
+  <h1 class="sr-only">Merry Christmas!</h1>
+  <button id="fire" aria-label="Tap to light the tree">
+    <canvas id="fireTxt" aria-hidden="true"></canvas>
+  </button>
+  <canvas id="pixelStatus" aria-hidden="true"></canvas>
+</div>
+<div id="caption" aria-hidden="true"><canvas id="captionTxt"></canvas></div>
+<button id="replay" aria-label="Replay" hidden><canvas id="replayTxt" width="76" height="16"></canvas></button>
+
+<script>
+/* ============================================================
+   One page, two scenes.
+   Intro  : pixel "MERRY CHRISTMAS!" + falling snow, pixel stars,
+            sparkles and the "TAP TO LIGHT THE TREE" button.
+   Tree   : the button press assembles the tiered pixel tree
+            (every pixel flies in, then twinkles). Replay returns.
+   The press also publishes over MQTT (public EMQX broker, no
+   account) so the tree lights on every device with this page
+   open; a BroadcastChannel covers the same device.
+   ============================================================ */
+const MQTT_URL   = "wss://broker.emqx.io:8084/mqtt";
+const MQTT_TOPIC = "xmas/tree-scan/xmas2025";
+
+/* minimal MQTT 3.1.1 client: CONNECT, SUBSCRIBE, PUBLISH (QoS 0) */
+function mqttLink(topic, clientId, onMessage){
+  let ws = null, ready = false, queue = [];
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  function vlen(n){ const out=[]; do{ let d=n%128; n=(n/128)|0; if(n>0) d|=0x80; out.push(d);}while(n>0); return out; }
+  function mStr(s){ const b = enc.encode(s); const out = new Uint8Array(2+b.length); out[0]=b.length>>8; out[1]=b.length&255; out.set(b,2); return out; }
+  function cat(parts){ const len = parts.reduce((a,p)=>a+p.length,0); const out = new Uint8Array(len); let o=0; parts.forEach(p=>{out.set(p,o);o+=p.length;}); return out; }
+  function send(buf){ if (ws && ws.readyState === 1) ws.send(buf); }
+  let pinger = null;
+  function connect(){
+    ready = false;
+    try { ws = new WebSocket(MQTT_URL, ['mqtt']); } catch(e){ return setTimeout(connect, 5000); }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      const body = cat([mStr('MQTT'), new Uint8Array([4, 0x02, 0, 60]), mStr(clientId + '-' + Date.now())]);
+      send(cat([new Uint8Array([0x10, ...vlen(body.length)]), body]));
+      if (!pinger) pinger = setInterval(() => send(new Uint8Array([0xC0, 0x00])), 45000); // PINGREQ
+    };
+    ws.onmessage = ev => {
+      const b = new Uint8Array(ev.data), type = b[0] >> 4;
+      if (type === 2){                                     // CONNACK -> SUBSCRIBE
+        const body = cat([new Uint8Array([0, 1]), mStr(topic), new Uint8Array([0])]);
+        send(cat([new Uint8Array([0x82, ...vlen(body.length)]), body]));
+      } else if (type === 9){                              // SUBACK
+        ready = true; queue.forEach(publish); queue = [];
+      } else if (type === 3){                              // PUBLISH
+        let idx = 1, mult = 1, val = 0;
+        do { const d = b[idx]; val += (d & 127) * mult; mult *= 128; idx++; } while (b[idx-1] & 128);
+        const tlen = (b[idx]<<8) | b[idx+1];
+        const t = dec.decode(b.slice(idx+2, idx+2+tlen));
+        const payload = dec.decode(b.slice(idx+2+tlen, idx+2+val));
+        if (t === topic && onMessage) onMessage(payload);
+      }
+    };
+    ws.onclose = () => { ready = false; setTimeout(connect, 3000); };
+    ws.onerror = () => {};
+  }
+  function publish(payload){
+    if (!ready){ queue.push(payload); return; }
+    const body = cat([mStr(topic), enc.encode(payload)]);
+    send(cat([new Uint8Array([0x30, ...vlen(body.length)]), body]));
+  }
+  connect();
+  return { publish };
+}
+try { window.__bc = new BroadcastChannel('xmas-scan-link');
+      window.__bc.onmessage = e => { if (e.data === 'scan') triggerScan(); }; } catch (e) {}
+window.addEventListener('storage', e => { if (e.key === 'xmas-scan-event') triggerScan(); });
+const relay = mqttLink(MQTT_TOPIC, 'xmas-page', payload => { if (payload === 'scan') triggerScan(); });
+
+/* ================= 5x7 pixel font — ALL text is pixel blocks ================= */
+const FONT = {
+  'A':["01110","10001","10001","11111","10001","10001","10001"],
+  'B':["11110","10001","10001","11110","10001","10001","11110"],
+  'C':["01110","10001","10000","10000","10000","10001","01110"],
+  'D':["11110","10001","10001","10001","10001","10001","11110"],
+  'E':["11111","10000","10000","11110","10000","10000","11111"],
+  'G':["01110","10001","10000","10111","10001","10001","01111"],
+  'H':["10001","10001","10001","11111","10001","10001","10001"],
+  'I':["11111","00100","00100","00100","00100","00100","11111"],
+  'K':["10001","10010","10100","11000","10100","10010","10001"],
+  'L':["10000","10000","10000","10000","10000","10000","11111"],
+  'M':["10001","11011","10101","10101","10001","10001","10001"],
+  'N':["10001","10001","11001","10101","10011","10001","10001"],
+  'O':["01110","10001","10001","10001","10001","10001","01110"],
+  'P':["11110","10001","10001","11110","10000","10000","10000"],
+  'R':["11110","10001","10001","11110","10100","10010","10001"],
+  'S':["01111","10000","10000","01110","00001","00001","11110"],
+  'T':["11111","00100","00100","00100","00100","00100","00100"],
+  'U':["10001","10001","10001","10001","10001","10001","01110"],
+  'W':["10001","10001","10001","10101","10101","10101","01010"],
+  'Y':["10001","10001","01010","00100","00100","00100","00100"],
+  '!':["00100","00100","00100","00100","00100","00000","00100"],
+  ',':["00000","00000","00000","00000","00100","00100","01000"],
+  '-':["00000","00000","00000","11111","00000","00000","00000"],
+  '·':["00000","00000","00000","00100","00000","00000","00000"],
+  ' ':["00000","00000","00000","00000","00000","00000","00000"]
+};
+function pixelMeasure(str, px){ return (str.length * 6 - 1) * px; }
+function pixelText(g, str, cx, cy, px, color, glow){
+  const w = pixelMeasure(str, px);
+  const x0 = cx - w / 2, y0 = cy - 3.5 * px;
+  if (glow){
+    g.save();
+    g.globalAlpha = 0.22;
+    g.fillStyle = color;
+    for (let i = 0; i < str.length; i++){
+      const m = FONT[str[i]] || FONT[' '];
+      for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++){
+        if (m[r][c] === '1') g.fillRect(x0 + i * 6 * px + c * px - px * 0.75, y0 + r * px - px * 0.75, px * 2.5, px * 2.5);
+      }
+    }
+    g.restore();
+  }
+  g.fillStyle = color;
+  for (let i = 0; i < str.length; i++){
+    const m = FONT[str[i]] || FONT[' '];
+    for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++){
+      if (m[r][c] === '1') g.fillRect(x0 + i * 6 * px + c * px, y0 + r * px, px, px);
+    }
+  }
+}
+function fitPx(str, maxW){ return Math.max(2, Math.floor(maxW / pixelMeasure(str, 1))); }
+function smallCanvas(id, str, px, color){
+  const el = document.getElementById(id);
+  const w = pixelMeasure(str, px) + 4 * px, h = 7 * px + 4 * px;
+  el.width = w; el.height = h;
+  el.style.width = (w / 2) + 'px'; el.style.height = (h / 2) + 'px';
+  pixelText(el.getContext('2d'), str, w / 2, h / 2, px, color);
+  return el;
+}
+smallCanvas('pixelSmall', 'YOU LIT THE TREE', 2, 'rgba(234,242,255,.6)');
+
+const BTN_STR = 'TAP TO LIGHT THE TREE';
+const btnPx = fitPx(BTN_STR, Math.min(innerWidth - 32, 340) - 48);
+const fireTxt = document.getElementById('fireTxt');
+function drawBtnLabel(str, color){
+  const w = pixelMeasure(str, btnPx) + 8 * btnPx, h = 7 * btnPx + 6 * btnPx;
+  fireTxt.width = w; fireTxt.height = h;
+  fireTxt.style.width = (w / 2) + 'px';
+  fireTxt.style.height = (h / 2) + 'px';
+  pixelText(fireTxt.getContext('2d'), str, w / 2, h / 2, btnPx, color, false);
+}
+drawBtnLabel(BTN_STR, '#ffd166');
+
+const statusEl = document.getElementById('pixelStatus');
+function drawStatus(str, color){
+  if (!str){ statusEl.width = 0; statusEl.height = 0; return; }
+  const px = fitPx(str, Math.min(innerWidth - 32, 340));
+  const w = pixelMeasure(str, px) + 4 * px, h = 7 * px + 4 * px;
+  statusEl.width = w; statusEl.height = h;
+  statusEl.style.width = (w / 2) + 'px';
+  statusEl.style.height = (h / 2) + 'px';
+  pixelText(statusEl.getContext('2d'), str, w / 2, h / 2, px, color);
+}
+
+/* replay button label */
+(function(){
+  const rc = document.getElementById('replayTxt').getContext('2d');
+  pixelText(rc, 'REPLAY', 38, 8, 2, 'rgba(234,242,255,.75)');
+})();
+/* caption label */
+const captionTxt = document.getElementById('captionTxt');
+(function(){
+  const str = 'MERRY CHRISTMAS · WITH LIGHT';
+  const px = fitPx(str, Math.min(innerWidth - 32, 560));
+  const w = pixelMeasure(str, px) + 4 * px, h = 7 * px + 4 * px;
+  captionTxt.width = w; captionTxt.height = h;
+  captionTxt.style.width = (w / 2) + 'px'; captionTxt.style.height = (h / 2) + 'px';
+  pixelText(captionTxt.getContext('2d'), str, w / 2, h / 2, px, '#ffd166', true);
+})();
+
+/* ================= 8-bit pixel headline ================= */
+const LINES = ["MERRY", "CHRISTMAS!"];
+const pt = document.getElementById('pixelText');
+const ptx = pt.getContext('2d');
+const PX = 10, GAP = PX;
+const SCALE = 3;
+const lineW = line => line.length * (5 * PX + GAP) - GAP;
+const maxW = Math.max(...LINES.map(lineW));
+const totalH = LINES.length * (7 * PX) + (LINES.length - 1) * PX * 2.5;
+pt.width = (maxW + PX * 2) * SCALE;
+pt.height = (totalH + PX * 2) * SCALE;
+pt.style.width = (maxW + PX * 2) + 'px';
+
+const cells = [];
+let appearT = 0.35;
+LINES.forEach((line, li) => {
+  const startY = li * (7 * PX + PX * 2.5);
+  [...line].forEach((ch, ci) => {
+    const map = FONT[ch];
+    const startX = li === 0 ? (maxW - lineW(line)) / 2 : 0;
+    for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++){
+      if (map[r][c] === '1'){
+        cells.push({
+          x: PX + startX + ci * (5 * PX + GAP) + c * PX,
+          y: PX + startY + r * PX,
+          hue: (ci * 40 + li * 130) % 360,
+          t0: appearT
+        });
+      }
+    }
+    appearT += 0.14;                        // letters appear one by one
+  });
+});
+let headlineBoot = performance.now();        // reset on replay
+function drawPixelText(t){
+  ptx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  ptx.clearRect(0, 0, pt.width / SCALE, pt.height / SCALE);
+  for (const p of cells){
+    const local = (t - p.t0) / 0.45;
+    if (local <= 0) continue;
+    const e = local >= 1 ? 1 : 1 - Math.pow(1 - local, 3);
+    const pop = local < 1 ? 1 + Math.sin(local * Math.PI) * 0.5 : 1;
+    const hue = (p.hue + t * 30) % 360;
+    const tw = 0.75 + 0.25 * Math.sin(t * 3 + p.x * 0.1 + p.y * 0.13);
+    const s = PX * e * pop;
+    ptx.globalAlpha = e * tw;
+    ptx.fillStyle = `hsl(${hue},95%,62%)`;
+    ptx.shadowColor = `hsl(${hue},95%,62%)`;
+    ptx.shadowBlur = 8;
+    ptx.fillRect(p.x + (PX - s) / 2, p.y + (PX - s) / 2, s, s);
+  }
+  ptx.globalAlpha = 1;
+  ptx.shadowBlur = 0;
+}
+
+/* ================= background: snow, pixel stars, sparkles ================= */
+const fx = document.getElementById('fx');
+const fc = fx.getContext('2d');
+let W = 0, H = 0, DPR = Math.min(devicePixelRatio || 1, 2);
+function resize(){
+  W = innerWidth; H = innerHeight;
+  fx.width = W * DPR; fx.height = H * DPR;
+  fc.setTransform(DPR, 0, 0, DPR, 0, 0);
+  initSnow(); initStars();
+}
+addEventListener('resize', resize);
+
+const snow = [];
+function initSnow(){
+  snow.length = 0;
+  for (let i = 0; i < 90; i++){
+    snow.push({
+      x: Math.random() * W, y: Math.random() * H,
+      s: 1 + Math.random() * 2 | 0,
+      vy: 16 + Math.random() * 40,
+      vx: (Math.random() - 0.5) * 10,
+      ph: Math.random() * 6.28, a: 0.3 + Math.random() * 0.5
+    });
+  }
+}
+function drawSnow(dt, t){
+  fc.fillStyle = '#dff3ff';
+  for (const f of snow){
+    f.y += f.vy * dt; f.x += (f.vx + Math.sin(t + f.ph) * 8) * dt;
+    if (f.y > H + 4){ f.y = -4; f.x = Math.random() * W; }
+    if (f.x > W + 4) f.x = -4; else if (f.x < -4) f.x = W + 4;
+    fc.globalAlpha = f.a;
+    fc.fillRect(f.x | 0, f.y | 0, f.s, f.s);
+  }
+  fc.globalAlpha = 1;
+}
+
+const stars = [];
+function initStars(){
+  stars.length = 0;
+  for (let i = 0; i < 26; i++){
+    stars.push({
+      x: Math.random() * W, y: Math.random() * H * 0.8,
+      s: 1 + Math.random() * 2 | 0,
+      ph: Math.random() * 6.28, sp: 0.8 + Math.random() * 2,
+      c: Math.random() < 0.5 ? '#ffd166' : '#6ee7ff'
+    });
+  }
+}
+function drawStars(t){
+  for (const s of stars){
+    const a = 0.15 + 0.85 * Math.max(0, Math.sin(t * s.sp + s.ph));
+    fc.globalAlpha = a;
+    fc.fillStyle = s.c;
+    fc.fillRect(s.x - s.s * 2, s.y - s.s, s.s * 5, s.s);
+    fc.fillRect(s.x - s.s, s.y - s.s * 2, s.s, s.s * 5);
+    fc.globalAlpha = a;
+    fc.fillStyle = '#ffffff';
+    fc.fillRect(s.x - s.s, s.y - s.s, s.s * 3, s.s * 3);
+  }
+  fc.globalAlpha = 1;
+}
+
+const sparks = [];
+function addSpark(x, y, n = 10){
+  for (let i = 0; i < n; i++){
+    const a = Math.random() * 6.28, sp = 30 + Math.random() * 160;
+    sparks.push({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.5 + Math.random() * 0.8, age: 0,
+      c: ['#ffd166','#6ee7ff','#ff6ee7','#ffffff'][i % 4],
+      s: 1 + Math.random() * 2 | 0
+    });
+  }
+}
+function drawSparks(dt){
+  for (let i = sparks.length - 1; i >= 0; i--){
+    const k = sparks[i];
+    k.age += dt;
+    if (k.age > k.life){ sparks.splice(i, 1); continue; }
+    k.vy += 60 * dt;
+    k.x += k.vx * dt; k.y += k.vy * dt;
+    fc.globalAlpha = 1 - k.age / k.life;
+    fc.fillStyle = k.c;
+    fc.fillRect(k.x | 0, k.y | 0, k.s, k.s);
+  }
+  fc.globalAlpha = 1;
+}
+
+/* ================= tiered pixel-art christmas tree ================= */
+function buildTree(){
+  const pts = [];
+  const rnd = Math.random;
+  const TIERS = 5, TH = 8;
+  const ROWS = TIERS * TH;
+  const greens = ['#1fae4f','#27c95f','#0e8f3c','#3ad97a','#159c46','#56e890'];
+  const lights = ['#bfeeb0','#e8ffd8','#8fdc78'];
+  const ormColors = ['#ff4d6d','#4dc9ff','#ff6ee7','#ffd166','#ffa94d'];
+
+  const halfAt = (tier, rr) => 2.5 + tier * 3.4 + rr * 0.9;
+
+  // shading: multiply a hex colour by a factor (light from the upper left)
+  function shade(hex, f){
+    const n = parseInt(hex.slice(1), 16);
+    const r = Math.min(255, ((n >> 16) & 255) * f) | 0;
+    const g = Math.min(255, ((n >> 8) & 255) * f) | 0;
+    const b = Math.min(255, (n & 255) * f) | 0;
+    return `rgb(${r},${g},${b})`;
+  }
+
+  for (let r = 0; r < ROWS; r++){
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = halfAt(tier, rr);
+    const tierBottom = rr >= TH - 2;
+    for (let c = -Math.ceil(half); c <= Math.ceil(half); c++){
+      if (Math.abs(c) > half) continue;
+      const edge = Math.abs(c) >= half - 1;
+      let color;
+      if (tierBottom && Math.abs(c) > half * 0.45 && rnd() < 0.85) color = lights[(rnd() * lights.length) | 0];
+      else if (edge && rr > TH * 0.3 && rnd() < 0.15) color = lights[(rnd() * lights.length) | 0];
+      else color = greens[(rnd() * greens.length) | 0];
+      // depth: bright on the upper-left, falling into shadow to the lower-right
+      const light = 1 - 0.30 * ((c + half) / (2 * half)) - 0.10 * (r / ROWS)
+                  + (rnd() - 0.5) * 0.06
+                  - (edge && c > 0 ? 0.12 : 0);
+      color = shade(color, Math.max(0.5, Math.min(1.08, light)));
+      pts.push({ col: c, row: r, c: color, kind: 'needle' });
+    }
+  }
+
+  for (let r = 2; r < ROWS; r++){
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = halfAt(tier, rr);
+    for (let c = -Math.ceil(half); c <= Math.ceil(half); c++){
+      if (Math.abs(c) > half - 1) continue;
+      const m1 = ((c - r * 0.9) % 11 + 11) % 11;
+      const m2 = ((c + r * 0.9) % 13 + 13) % 13;
+      if (m1 < 1.6) pts.push({ col: c, row: r, c: rnd() < 0.9 ? '#ff5a5a' : '#ffd166', kind: 'ribbon' });
+      else if (m2 < 1.2) pts.push({ col: c, row: r, c: rnd() < 0.9 ? '#ffd166' : '#ff5a5a', kind: 'ribbon' });
+    }
+  }
+
+  for (let i = 0; i < 42; i++){
+    const r = 3 + ((rnd() * (ROWS - 6)) | 0);
+    const tier = Math.min((r / TH) | 0, TIERS - 1);
+    const rr = r - tier * TH;
+    const half = Math.floor(halfAt(tier, rr)) - 1;
+    const c = ((rnd() * (half * 2 + 1)) | 0) - half;
+    const color = ormColors[(rnd() * ormColors.length) | 0];
+    pts.push({ col: c, row: r, c: color, kind: 'ornament' });
+    if (rnd() < 0.45){
+      pts.push({ col: c + 1, row: r, c: color, kind: 'ornament' });
+      pts.push({ col: c, row: r + 1, c: color, kind: 'ornament' });
+      pts.push({ col: c + 1, row: r + 1, c: color, kind: 'ornament' });
+    }
+  }
+
+  for (let r = ROWS; r < ROWS + 6; r++){
+    for (let c = -2; c <= 2; c++){
+      pts.push({ col: c, row: r, c: rnd() < 0.5 ? '#8a5a2b' : '#6e4520', kind: 'trunk' });
+    }
+  }
+
+  const STAR = [
+    "0001000",
+    "0011100",
+    "1111111",
+    "0111110",
+    "0011100",
+    "0110110",
+    "0100010"
+  ];
+  const starRow0 = -9;
+  STAR.forEach((line, r) => {
+    [...line].forEach((ch, c) => {
+      if (ch !== '1') return;
+      const isRim = r === 0 || r === 6 || c === 0 || c === 6;
+      const color = isRim ? '#e89b2e' : (rnd() < 0.25 ? '#fff3b0' : '#ffd166');
+      pts.push({ col: c - 3, row: starRow0 + r, c: color, kind: 'star' });
+    });
+  });
+
+  for (const p of pts){
+    const a = rnd() * 6.28, R = 0.35 + rnd() * 0.75;
+    p.sxN = Math.cos(a) * R;
+    p.syN = (rnd() * 2 - 1) * 0.9;
+    p.delay = Math.max(0, p.row) * 0.04 + rnd() * 0.35;
+    p.dur = 0.9 + rnd() * 0.8;
+    p.tw = rnd() * Math.PI * 2;
+    // calm twinkle: most pixels stay steady, only a few glow softly and slowly
+    p.tws = p.kind === 'star' ? 0.5 : (p.kind === 'ornament' ? 0.35 + rnd() * 0.3 : (rnd() < 0.08 ? 0.3 + rnd() * 0.3 : 0));
+  }
+  return pts;
+}
+
+/* burst pixels when the tree is summoned */
+const burst = [];
+function makeBurst(cx, cy){
+  for (let i = 0; i < 260; i++){
+    const a = Math.random() * 6.28, sp = 120 + Math.random() * 520;
+    burst.push({
+      x: cx, y: cy,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 140,
+      life: 0.7 + Math.random() * 1.1, age: 0,
+      c: ['#ffd166','#6ee7ff','#ff6ee7','#ffffff'][i % 4],
+      s: (2 + Math.random() * 4) | 0
+    });
+  }
+}
+
+/* mouse press / touch sparkle effect */
+addEventListener('pointerdown', e => addSpark(e.clientX, e.clientY));
+
+/* ================= state machine: intro → burst → tree ================= */
+let state = 'intro';
+let tree = null, treeStart = 0;
+const stage = document.getElementById('stage');
+const caption = document.getElementById('caption');
+const replayBtn = document.getElementById('replay');
+const btn = document.getElementById('fire');
+
+function triggerScan(){
+  if (state !== 'intro') return;
+  state = 'burst';
+  stage.classList.add('hidden');            // pixel headline + button step aside
+  makeBurst(W / 2, H * 0.42);
+  setTimeout(() => {
+    state = 'tree';
+    tree = buildTree();
+    treeStart = performance.now() / 1000;
+    setTimeout(() => { caption.classList.add('show'); replayBtn.hidden = false; replayBtn.classList.add('show'); }, 4200);
+  }, 550);
+}
+function backToIntro(){
+  caption.classList.remove('show'); replayBtn.classList.remove('show'); replayBtn.hidden = true;
+  tree = null; burst.length = 0;
+  headlineBoot = performance.now();
+  stage.classList.remove('hidden');
+  btn.classList.remove('done');
+  drawBtnLabel(BTN_STR, '#ffd166');
+  drawStatus('');
+  state = 'intro';
+}
+btn.addEventListener('click', () => {
+  const r = btn.getBoundingClientRect();
+  addSpark(r.left + r.width / 2, r.top + r.height / 2, 40);
+  triggerScan();
+  // tell every other device too; repeat to beat broker routing delays
+  for (let i = 0; i < 6; i++){
+    setTimeout(() => relay.publish('scan'), i * 800);
+  }
+  try { window.__bc && window.__bc.postMessage('scan'); } catch (e) {}
+  try { localStorage.setItem('xmas-scan-event', String(Date.now())); } catch (e) {}
+  btn.classList.add('done');
+  drawBtnLabel('MAGIC SENT', '#6ee7ff');
+  drawStatus('MERRY CHRISTMAS', '#ffd166');
+});
+replayBtn.addEventListener('click', backToIntro);
+
+/* ================= main loop ================= */
+let last = performance.now(), boot = last;
+function frame(now){
+  const t = (now - boot) / 1000;
+  const ht = (now - headlineBoot) / 1000;
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  fc.clearRect(0, 0, W, H);
+  fc.fillStyle = '#000'; fc.fillRect(0, 0, W, H);
+  drawStars(t);
+  drawSnow(dt, t);
+  drawSparks(dt);
+
+  /* burst */
+  for (let i = burst.length - 1; i >= 0; i--){
+    const b = burst[i];
+    b.age += dt;
+    if (b.age > b.life){ burst.splice(i, 1); continue; }
+    b.vy += 420 * dt;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    fc.globalAlpha = 1 - b.age / b.life;
+    fc.fillStyle = b.c;
+    fc.fillRect(b.x | 0, b.y | 0, b.s, b.s);
+  }
+  fc.globalAlpha = 1;
+
+  /* tiered pixel tree */
+  if (tree){
+    const PXs = Math.max(6, Math.min(W * 0.85 / 48, H * 0.62 / 58));
+    const cx = W / 2, cy = H * 0.47 - 21 * PXs;
+    const elapsed = t - treeStart;
+    for (const p of tree){
+      const tx = cx + p.col * PXs;
+      const ty = cy + p.row * PXs;
+      const sx = cx + p.sxN * W * 0.6;
+      const sy = H / 2 + p.syN * H * 0.6;
+      const local = (elapsed - p.delay) / p.dur;
+      if (local <= 0) continue;
+      let x, y, appear;
+      if (local >= 1){ x = tx; y = ty; appear = 1; }
+      else {
+        const e = 1 - Math.pow(1 - local, 3);
+        x = sx + (tx - sx) * e;
+        y = sy + (ty - sy) * e;
+        appear = e;
+      }
+      const size = PXs * (0.35 + 0.65 * appear);
+      const twinkle = p.tws ? 0.72 + 0.28 * Math.sin(t * p.tws * 2 + p.tw) : 1;
+      fc.globalAlpha = Math.min(appear, 1) * twinkle;
+      fc.fillStyle = p.c;
+      fc.fillRect(x - size / 2, y - size / 2, size, size);
+      if (p.kind === 'star' && appear > 0.9){
+        fc.globalAlpha = twinkle * 0.9;
+        fc.fillStyle = '#ffffff';
+        const s2 = size * 0.4;
+        fc.fillRect(x - s2 / 2, y - s2 / 2, s2, s2);
+      }
+    }
+    fc.globalAlpha = 1;
+  }
+
+  /* intro scene headline (hidden while the tree is up) */
+  if (state === 'intro') drawPixelText(ht);
+
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
